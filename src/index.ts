@@ -10,6 +10,14 @@ export { PredictionsClient, type PredictionsClientConfig } from './client.js';
 export { ClobClient, type ClobClientConfig, type MarketSubscription } from './clob.js';
 export { ChainClient, type ChainClientConfig } from './chain.js';
 
+// Market-maker helpers
+export { InventoryTracker } from './market-maker/index.js';
+export { computeQuote, type QuoteStrategy, type Quote } from './market-maker/index.js';
+export { checkLimits, type RiskConfig, type RiskCheckResult } from './market-maker/index.js';
+
+// Agent façade
+export { AgentClient } from './agent/agent-client.js';
+
 // All shared types
 export {
   // Result helpers
