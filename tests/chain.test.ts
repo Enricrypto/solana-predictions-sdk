@@ -36,6 +36,12 @@ const mockGetLatestBlockhash = vi.hoisted(() =>
   }),
 )
 
+// Spy on the outer getLatestBlockhash(opts) call so tests can assert
+// the commitment option was forwarded correctly.
+const mockGetLatestBlockhashRpc = vi.hoisted(() =>
+  vi.fn((_opts?: unknown) => ({ send: mockGetLatestBlockhash })),
+)
+
 // signTransactionMessageWithSigners is mocked so tests don't need a real
 // Ed25519 CryptoKeyPair that can sign Solana transaction messages.
 const mockSignTx = vi.hoisted(() => vi.fn(async (msg: unknown) => msg))
@@ -47,7 +53,7 @@ vi.mock("@solana/kit", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@solana/kit")>()
 
   const mockRpc = {
-    getLatestBlockhash: () => ({ send: mockGetLatestBlockhash }),
+    getLatestBlockhash: mockGetLatestBlockhashRpc,
   }
 
   return {
@@ -109,6 +115,9 @@ beforeEach(() => {
       lastValidBlockHeight: 1000n,
     },
   })
+  mockGetLatestBlockhashRpc.mockImplementation(
+    (_opts?: unknown) => ({ send: mockGetLatestBlockhash }),
+  )
   mockSendAndConfirm.mockResolvedValue(undefined)
   mockSignTx.mockImplementation(async (msg: unknown) => msg)
   mockGetSig.mockReturnValue(
@@ -254,7 +263,7 @@ describe("ChainClient constructor", () => {
 
     await (client as any)._sendInstruction(MOCK_INSTRUCTION)
 
-    expect(mockGetLatestBlockhash).toHaveBeenCalledWith({
+    expect(mockGetLatestBlockhashRpc).toHaveBeenCalledWith({
       commitment: "confirmed",
     })
   })
@@ -271,7 +280,7 @@ describe("ChainClient constructor", () => {
 
     await (client as any)._sendInstruction(MOCK_INSTRUCTION)
 
-    expect(mockGetLatestBlockhash).toHaveBeenCalledWith({
+    expect(mockGetLatestBlockhashRpc).toHaveBeenCalledWith({
       commitment: "finalized",
     })
   })

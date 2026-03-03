@@ -433,8 +433,8 @@ describe("reconnect", () => {
     ws2.simulateOpen()
     ws2.simulateClose() // drop again
 
-    // Second reconnect: delay = 10 * 2^1 = 20ms
-    vi.advanceTimersByTime(15)
+    // Second reconnect: reconnectAttempts resets to 0 on open, so delay = 10 * 2^0 = 10ms
+    vi.advanceTimersByTime(5)
     expect(getLastWs()).toBe(ws2) // not yet
 
     vi.advanceTimersByTime(10)
