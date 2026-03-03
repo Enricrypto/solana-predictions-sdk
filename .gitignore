@@ -1,0 +1,13 @@
+# Project-specific
+CLAUDE.md
+TODOS.md
+.claude/skills/
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+
+# TypeScript incremental build cache
+*.tsbuildinfo
