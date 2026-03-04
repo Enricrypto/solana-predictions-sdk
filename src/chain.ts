@@ -225,6 +225,9 @@ export class ChainClient {
     amount: bigint,
     accounts: Pick<DepositParams, 'signerUsdcAta' | 'escrowAccount'>,
   ): Promise<Result<string, SdkError>> {
+    if (amount <= 0n) {
+      return err({ code: 'UNKNOWN', message: 'deposit amount must be greater than 0' });
+    }
     let instruction: IInstruction;
     try {
       instruction = buildDepositInstruction({
@@ -252,6 +255,9 @@ export class ChainClient {
     amount: bigint,
     accounts: Pick<WithdrawParams, 'signerUsdcAta' | 'escrowAccount'>,
   ): Promise<Result<string, SdkError>> {
+    if (amount <= 0n) {
+      return err({ code: 'UNKNOWN', message: 'withdraw amount must be greater than 0' });
+    }
     let instruction: IInstruction;
     try {
       instruction = buildWithdrawInstruction({

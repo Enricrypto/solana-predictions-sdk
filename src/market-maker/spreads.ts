@@ -1,4 +1,4 @@
-import type { OrderBook, Position, SdkError } from '../types.js'
+import type { OrderBook, Position, SdkError, AgentAction } from '../types.js'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -22,6 +22,11 @@ export interface QuoteStrategy {
    * cancel fails, or a risk limit is hit). Default: console.error.
    */
   onError?: (error: SdkError) => void
+  /**
+   * Called on every significant agent action (order placed, cancelled, skipped).
+   * Use to build a persistent audit trail. Default: no-op.
+   */
+  onAction?: (action: AgentAction) => void
 }
 
 export interface Quote {

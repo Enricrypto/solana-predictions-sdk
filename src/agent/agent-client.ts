@@ -6,6 +6,9 @@
  *
  *   startQuoting(marketId, strategy)
  *     │
+ *     ├── getOpenOrders (ghost-order sweep)
+ *     │       └── cancelOrder for each ghost order → onAction STARTUP_CANCEL
+ *     │
  *     └── subscribeMarket
  *           │
  *           ├── onBook ──► [quotingInProgress guard]
@@ -14,9 +17,9 @@
  *           │                  │
  *           │             checkLimits
  *           │                  │
- *           │             cancel tracked BID + ASK
+ *           │             cancel tracked BID + ASK → onAction ORDER_CANCELLED
  *           │                  │
- *           │             place new BID + ASK
+ *           │             place new BID + ASK   → onAction ORDER_PLACED
  *           │
  *           └── onFill ──► inventory.applyFill
  *
@@ -24,10 +27,10 @@
  *
  *   markets Map ──► { market-1: QuotingState, market-2: QuotingState, ... }
  *                              │
- *                   { strategy, openBidId, openAskId, quotingInProgress }
+ *                   { marketId, strategy, openBidId, openAskId, quotingInProgress }
  */
 
-import type { OrderBook, SdkError } from '../types.js'
+import type { OrderBook, SdkError, AgentAction } from '../types.js'
 import { ok, type Result } from '../types.js'
 import type { PredictionsClient } from '../client.js'
 import { InventoryTracker } from '../market-maker/inventory.js'
@@ -37,6 +40,7 @@ import { checkLimits } from '../market-maker/risk.js'
 // ─── Internal state ───────────────────────────────────────────────────────────
 
 interface QuotingState {
+  marketId: string
   strategy: QuoteStrategy
   openBidId: string | null
   openAskId: string | null
@@ -60,16 +64,44 @@ export class AgentClient {
 
   /**
    * Start the quoting loop for a market.
+   * Performs a ghost-order sweep on startup: any open orders left from a
+   * previous session are cancelled before subscribing.
    * If already quoting this market, the strategy is replaced.
    */
-  startQuoting(marketId: string, strategy: QuoteStrategy): void {
+  async startQuoting(marketId: string, strategy: QuoteStrategy): Promise<void> {
     const state: QuotingState = {
+      marketId,
       strategy,
       openBidId: null,
       openAskId: null,
       quotingInProgress: false,
     }
     this.markets.set(marketId, state)
+
+    // Ghost-order sweep: cancel any open orders from a prior session.
+    const openResult = await this.client.clob.getOpenOrders(marketId)
+    if (openResult.ok) {
+      await Promise.all(
+        openResult.value.map(async (order) => {
+          const cancelResult = await this.client.clob.cancelOrder(order.id)
+          if (cancelResult.ok) {
+            state.strategy.onAction?.({
+              type: 'STARTUP_CANCEL',
+              marketId,
+              orderId: order.id,
+            })
+          } else {
+            console.warn(
+              `[AgentClient] startQuoting: ghost-order cancel failed for ${order.id}: ${cancelResult.error.message}`,
+            )
+          }
+        }),
+      )
+    } else {
+      console.warn(
+        `[AgentClient] startQuoting: getOpenOrders failed: ${openResult.error.message}`,
+      )
+    }
 
     this.client.clob.subscribeMarket(marketId, {
       onBook: (book) => {
@@ -121,8 +153,15 @@ export class AgentClient {
     let cancelled = 0
 
     if (state.openBidId) {
-      const result = await this.client.clob.cancelOrder(state.openBidId)
+      const orderId = state.openBidId
+      const result = await this.client.clob.cancelOrder(orderId)
       if (result.ok) {
+        state.strategy.onAction?.({
+          type: 'ORDER_CANCELLED',
+          marketId,
+          side: 'BID',
+          orderId,
+        })
         state.openBidId = null
         cancelled++
       } else {
@@ -133,8 +172,15 @@ export class AgentClient {
     }
 
     if (state.openAskId) {
-      const result = await this.client.clob.cancelOrder(state.openAskId)
+      const orderId = state.openAskId
+      const result = await this.client.clob.cancelOrder(orderId)
       if (result.ok) {
+        state.strategy.onAction?.({
+          type: 'ORDER_CANCELLED',
+          marketId,
+          side: 'ASK',
+          orderId,
+        })
         state.openAskId = null
         cancelled++
       } else {
@@ -177,13 +223,18 @@ export class AgentClient {
       maxLoss: state.strategy.maxLoss,
     })
     if (!risk.canQuote) {
-      onError({ code: 'UNKNOWN', message: risk.reason ?? 'Risk limit exceeded' })
+      const reason = risk.reason ?? 'Risk limit exceeded'
+      state.strategy.onAction?.({ type: 'QUOTE_SKIPPED', marketId, reason })
+      onError({ code: 'UNKNOWN', message: reason })
       return
     }
 
     // Compute quote
     const quote = computeQuote(book, position, state.strategy)
-    if (!quote) return // book too thin to quote
+    if (!quote) {
+      state.strategy.onAction?.({ type: 'QUOTE_SKIPPED', marketId, reason: 'book too thin' })
+      return
+    }
 
     // Cancel existing quotes before re-quoting
     await this._cancelTracked(state)
@@ -208,12 +259,28 @@ export class AgentClient {
 
     if (bidResult.ok) {
       state.openBidId = bidResult.value.id
+      state.strategy.onAction?.({
+        type: 'ORDER_PLACED',
+        marketId,
+        side: 'BID',
+        orderId: bidResult.value.id,
+        price: quote.bidPrice,
+        size: quote.size,
+      })
     } else {
       onError(bidResult.error)
     }
 
     if (askResult.ok) {
       state.openAskId = askResult.value.id
+      state.strategy.onAction?.({
+        type: 'ORDER_PLACED',
+        marketId,
+        side: 'ASK',
+        orderId: askResult.value.id,
+        price: quote.askPrice,
+        size: quote.size,
+      })
     } else {
       onError(askResult.error)
     }
@@ -221,23 +288,37 @@ export class AgentClient {
 
   private async _cancelTracked(state: QuotingState): Promise<void> {
     if (state.openBidId) {
-      const result = await this.client.clob.cancelOrder(state.openBidId)
+      const orderId = state.openBidId
+      const result = await this.client.clob.cancelOrder(orderId)
       if (result.ok) {
+        state.strategy.onAction?.({
+          type: 'ORDER_CANCELLED',
+          marketId: state.marketId,
+          side: 'BID',
+          orderId,
+        })
         state.openBidId = null
       } else {
         console.warn(
-          `[AgentClient] Cancel BID ${state.openBidId} failed: ${result.error.message}`,
+          `[AgentClient] Cancel BID ${orderId} failed: ${result.error.message}`,
         )
       }
     }
 
     if (state.openAskId) {
-      const result = await this.client.clob.cancelOrder(state.openAskId)
+      const orderId = state.openAskId
+      const result = await this.client.clob.cancelOrder(orderId)
       if (result.ok) {
+        state.strategy.onAction?.({
+          type: 'ORDER_CANCELLED',
+          marketId: state.marketId,
+          side: 'ASK',
+          orderId,
+        })
         state.openAskId = null
       } else {
         console.warn(
-          `[AgentClient] Cancel ASK ${state.openAskId} failed: ${result.error.message}`,
+          `[AgentClient] Cancel ASK ${orderId} failed: ${result.error.message}`,
         )
       }
     }

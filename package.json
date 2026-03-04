@@ -20,7 +20,7 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "@cypher/claude-skills": "github:Enricrypto/cypher-claude-skills",
+    "@cypher_digital/claude-skills": "^1.0.0",
     "@types/node": "^22.0.0",
     "@types/ws": "^8.5.0",
     "litesvm": "^0.3.0",

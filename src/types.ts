@@ -173,3 +173,14 @@ export interface OrderBookSnapshot {
   bids: OrderBookSide;
   asks: OrderBookSide;
 }
+
+// ─── Agent actions ────────────────────────────────────────────────────────────
+//
+//  Structured audit record emitted by AgentClient on every significant action.
+//  Wire `onAction` in QuoteStrategy to a persistent log for incident replay.
+//
+export type AgentAction =
+  | { type: 'ORDER_PLACED';    marketId: string; side: OrderType; orderId: string; price: number; size: number }
+  | { type: 'ORDER_CANCELLED'; marketId: string; side: OrderType; orderId: string }
+  | { type: 'STARTUP_CANCEL';  marketId: string; orderId: string }
+  | { type: 'QUOTE_SKIPPED';   marketId: string; reason: string }

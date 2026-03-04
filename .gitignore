@@ -3,6 +3,11 @@ CLAUDE.md
 TODOS.md
 .claude/skills/
 
+# Environment files — never commit secrets
+.env
+.env.*
+!.env.example
+
 # Dependencies
 node_modules/
 

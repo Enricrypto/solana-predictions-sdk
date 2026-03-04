@@ -43,4 +43,6 @@ export {
   type OrderBook,
   // Positions
   type Position,
+  // Agent audit trail
+  type AgentAction,
 } from './types.js';

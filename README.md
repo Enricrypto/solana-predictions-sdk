@@ -25,9 +25,10 @@ TypeScript SDK for AI agents acting as market makers on a hybrid predictions mar
 │   .clob  ──►  ClobClient                                         │
 │                 REST:  placeOrder / cancelOrder / amendOrder     │
 │                 WS:    order book snapshots + fill events        │
-│                 Auth:  Ed25519 keypair-signed headers            │
+│                 Auth:  Ed25519 keypair-signed headers + frames   │
 │                 WS:    auto-reconnect + exponential backoff      │
 │                        seq-gap detection → forced re-sync       │
+│                        runtime schema validation on all frames   │
 │                                                                  │
 │   .chain ──►  ChainClient                                        │
 │                 deposit / withdraw / claimWinnings              │
@@ -67,8 +68,8 @@ const signer = await createKeyPairSignerFromBytes(secretKeyBytes)
 
 const client = new PredictionsClient({
   clob: {
-    baseUrl: "https://clob.example.com",
-    wsUrl: "wss://clob.example.com/ws"
+    baseUrl: "https://clob.example.com",   // must be HTTPS
+    wsUrl: "wss://clob.example.com/ws"     // must be WSS
   },
   chain: {
     rpcUrl: "https://api.devnet.solana.com",
@@ -102,13 +103,15 @@ import { AgentClient } from "solana-predictions-sdk"
 
 const agent = new AgentClient(client)
 
-// Start a passive market-making loop: quotes update on every order book change
-agent.startQuoting("market-1", {
+// Start a passive market-making loop.
+// Cancels any ghost orders from a prior session before subscribing.
+await agent.startQuoting("market-1", {
   halfSpread: 2,    // place bid at mid−2, ask at mid+2
   quoteSize: 100,   // shares per side
   maxDelta: 500,    // stop quoting if net YES/NO exposure exceeds 500
   maxLoss: 1000,    // stop quoting if unrealised P&L drops below −1000
-  onError: (e) => console.error("Quote error:", e.message)
+  onError: (e) => console.error("Quote error:", e.message),
+  onAction: (a) => db.insert("agent_log", a) // structured audit trail
 })
 
 // Inspect current position
@@ -131,19 +134,23 @@ await agent.disconnect()
 
 ### Core SDK (`src/`)
 
-| File        | Description                                                                                     |
-| ----------- | ----------------------------------------------------------------------------------------------- |
-| `types.ts`  | All shared types: `Result<T,E>`, `SdkError`, `Market`, `Order`, `Fill`, `OrderBook`, `Position` |
-| `clob.ts`   | Off-chain CLOB client — REST + WebSocket                                                        |
-| `chain.ts`  | On-chain settlement client                                                                      |
-| `client.ts` | `PredictionsClient` — root entry point composing both clients                                   |
-| `index.ts`  | Public barrel export                                                                            |
+| File        | Description                                                                                               |
+| ----------- | --------------------------------------------------------------------------------------------------------- |
+| `types.ts`  | All shared types: `Result<T,E>`, `SdkError`, `Market`, `Order`, `Fill`, `OrderBook`, `Position`, `AgentAction` |
+| `clob.ts`   | Off-chain CLOB client — REST + WebSocket                                                                  |
+| `chain.ts`  | On-chain settlement client                                                                                |
+| `client.ts` | `PredictionsClient` — root entry point composing both clients                                             |
+| `index.ts`  | Public barrel export                                                                                      |
 
 ### ClobClient
 
 - **REST methods:** `placeOrder`, `cancelOrder`, `amendOrder`, `getOrder`, `getOpenOrders`
 - **WebSocket:** `subscribeMarket`, `unsubscribeMarket`, `getBook`
-- **Auth:** Every REST request and WS subscription is signed with the agent's Ed25519 keypair. Header scheme: `X-Timestamp`, `X-Public-Key`, `X-Signature` (base64url of `"<ts>:<METHOD>:<path>:<body>"`).
+- **REST auth:** Every request is signed with the agent's Ed25519 keypair. Header scheme: `X-Timestamp`, `X-Public-Key`, `X-Signature` (base64url of `"<ts>:<METHOD>:<path>:<body>"`).
+- **WS auth:** Optional signed AUTH frame on connect (`wsAuth.signedFrame: true`) — signs `"WS_AUTH:<timestamp>"` with the existing keypair, no extra secret. Optional URL token (`wsAuth.urlToken`) for servers using pre-shared token auth.
+- **HTTPS/WSS enforcement:** Constructor throws immediately if `baseUrl` uses `http://` or `wsUrl` uses `ws://`. Signed credentials must never travel over plaintext.
+- **Schema validation:** All incoming WS frames are validated at runtime before processing. Unknown types, missing fields, and malformed JSON are silently dropped.
+- **Error truncation:** Server error bodies are capped at 200 chars to prevent internal details leaking into logs.
 - **Reconnect:** Exponential backoff with configurable `initialDelayMs`, `maxDelayMs`, `maxAttempts`. Defaults: 500ms / 30s / 10 retries.
 - **Seq-gap detection:** If a WS diff arrives with a `prevSeq` that doesn't match local state, the local book is invalidated and the connection is closed — triggering a reconnect and fresh snapshot.
 - **Internal book state:** The client maintains a full `OrderBook` per market in memory. `onBook` always receives a consistent snapshot, never a raw diff.
@@ -151,6 +158,7 @@ await agent.disconnect()
 ### ChainClient
 
 - **Methods:** `deposit(amount, accounts)`, `withdraw(amount, accounts)`, `claimWinnings(marketId, accounts)`
+- **Input validation:** `deposit` and `withdraw` reject amounts of `0` or less immediately.
 - **Transaction pipeline:** Built with `@solana/kit` — fetches latest blockhash, builds a v0 transaction message, signs with the agent keypair, sends and confirms.
 - **Commitment:** Configurable (default: `"confirmed"`).
 - **Instruction builders:** Currently stubs that throw with a clear message. Replace with Codama-generated clients once the real Anchor IDL is available (see Phase 3 #3).
@@ -232,24 +240,42 @@ const { canQuote, reason } = checkLimits(position, { maxDelta, maxLoss })
 
 ```typescript
 interface QuotingState {
-  strategy: QuoteStrategy   // halfSpread, quoteSize, maxDelta?, maxLoss?, onError?
-  openBidId: string | null  // last placed BID order ID
-  openAskId: string | null  // last placed ASK order ID
-  quotingInProgress: boolean // concurrent-requote guard
+  marketId: string              // market this state belongs to
+  strategy: QuoteStrategy       // halfSpread, quoteSize, maxDelta?, maxLoss?, onError?, onAction?
+  openBidId: string | null      // last placed BID order ID
+  openAskId: string | null      // last placed ASK order ID
+  quotingInProgress: boolean    // concurrent-requote guard
 }
 ```
+
+**`startQuoting` startup sequence (async):**
+
+1. Call `getOpenOrders(marketId)` — cancel any ghost orders left from a prior session, emitting `STARTUP_CANCEL` for each
+2. Subscribe via `subscribeMarket` — quoting loop begins on the first `onBook` event
 
 **Quoting loop per `onBook` event:**
 
 1. Skip if `quotingInProgress` (concurrent requote guard — prevents overlapping async chains)
-2. `checkLimits` — call `onError` and abort if risk limits exceeded
-3. `computeQuote` — abort silently if book is too thin
-4. `_cancelTracked` — cancel existing BID and ASK (best-effort, warns on failure)
-5. `Promise.all(placeOrder BID, placeOrder ASK)` — record new IDs in state
+2. `checkLimits` — call `onError` + emit `QUOTE_SKIPPED` and abort if risk limits exceeded
+3. `computeQuote` — emit `QUOTE_SKIPPED` and abort silently if book is too thin
+4. `_cancelTracked` — cancel existing BID and ASK (best-effort, warns on failure), emitting `ORDER_CANCELLED` for each
+5. `Promise.all(placeOrder BID, placeOrder ASK)` — record new IDs in state, emitting `ORDER_PLACED` for each
 
-**`flattenPosition`** — cancel-only, no REST calls to fetch open orders. Uses in-memory tracked IDs. Continues to cancel ASK even if BID cancel fails. Returns `{ cancelled: number }`.
+**`flattenPosition`** — cancel-only, no REST calls to fetch open orders. Uses in-memory tracked IDs. Continues to cancel ASK even if BID cancel fails. Emits `ORDER_CANCELLED` on success. Returns `{ cancelled: number }`.
 
 **`onFill` handler** — calls `inventory.applyFill(fill)` and clears `openBidId`/`openAskId` when the tracked order is fully consumed, preventing ghost-cancel calls on the next requote.
+
+**`onAction` audit trail** — every significant action emits a structured `AgentAction` record:
+
+```typescript
+type AgentAction =
+  | { type: 'ORDER_PLACED';    marketId: string; side: OrderType; orderId: string; price: number; size: number }
+  | { type: 'ORDER_CANCELLED'; marketId: string; side: OrderType; orderId: string }
+  | { type: 'STARTUP_CANCEL';  marketId: string; orderId: string }
+  | { type: 'QUOTE_SKIPPED';   marketId: string; reason: string }
+```
+
+Wire `onAction` to a persistent log for incident replay and position reconciliation.
 
 ### Tests
 
@@ -257,16 +283,16 @@ interface QuotingState {
 npm test
 ```
 
-73 tests across 5 test files, all passing:
+91 tests across 6 test files, all passing:
 
-| File                               | Tests | Coverage                                                              |
-| ---------------------------------- | ----- | --------------------------------------------------------------------- |
-| `tests/clob.test.ts`               | 18    | REST, WS snapshot/diff, seq-gap, reconnect backoff, unsubscribe       |
-| `tests/chain.test.ts`              | 11    | Stub behaviour, `_sendInstruction` internals, RPC/confirm errors      |
-| `tests/market-maker/inventory.test.ts` | 11 | All 4 fill direction combos, accumulation, clear, getAllPositions    |
-| `tests/market-maker/spreads.test.ts`   | 8  | Null cases, mid computation, clamping, degenerate spread, quoteSize  |
-| `tests/market-maker/risk.test.ts`      | 8  | Both limits, exact boundaries, Infinity defaults, combined checks    |
-| `tests/agent/agent-client.test.ts`     | 17 | startQuoting, onFill inventory, onBook loop, concurrent guard, stopQuoting, flattenPosition (partial failure), risk block |
+| File                                   | Tests | Coverage                                                                                      |
+| -------------------------------------- | ----- | --------------------------------------------------------------------------------------------- |
+| `tests/clob.test.ts`                   | 31    | REST, HTTPS enforcement, WS snapshot/diff, schema validation, WS auth, seq-gap, reconnect, unsubscribe |
+| `tests/chain.test.ts`                  | 12    | Stub behaviour, `_sendInstruction` internals, RPC/confirm errors, amount validation           |
+| `tests/market-maker/inventory.test.ts` | 11    | All 4 fill direction combos, accumulation, clear, getAllPositions                             |
+| `tests/market-maker/spreads.test.ts`   | 8     | Null cases, mid computation, clamping, degenerate spread, quoteSize                          |
+| `tests/market-maker/risk.test.ts`      | 8     | Both limits, exact boundaries, Infinity defaults, combined checks                            |
+| `tests/agent/agent-client.test.ts`     | 21    | startQuoting (ghost-order sweep), onFill inventory, onBook loop, concurrent guard, stopQuoting, flattenPosition, risk block, onAction audit trail |
 
 ---
 
@@ -344,14 +370,14 @@ solana-predictions-sdk/
 │   └── agent/
 │       └── agent-client.ts    # AgentClient — high-level quoting loop façade
 ├── tests/
-│   ├── clob.test.ts           # ClobClient unit tests (18)
-│   ├── chain.test.ts          # ChainClient unit tests (11)
+│   ├── clob.test.ts           # ClobClient unit tests (31)
+│   ├── chain.test.ts          # ChainClient unit tests (12)
 │   ├── market-maker/
 │   │   ├── inventory.test.ts  # InventoryTracker tests (11)
 │   │   ├── spreads.test.ts    # computeQuote tests (8)
 │   │   └── risk.test.ts       # checkLimits tests (8)
 │   └── agent/
-│       └── agent-client.test.ts # AgentClient tests (17)
+│       └── agent-client.test.ts # AgentClient tests (21)
 ├── examples/
 │   └── simple-mm.ts           # Fixed-spread market maker agent
 ├── package.json

@@ -59,13 +59,13 @@ import {
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 export interface ClobClientConfig {
-  /** Base URL of the CLOB REST API, e.g. "https://clob.example.com" */
+  /** Base URL of the CLOB REST API. Must use HTTPS in production. */
   baseUrl: string
-  /** WebSocket URL of the CLOB streaming API, e.g. "wss://clob.example.com/ws" */
+  /** WebSocket URL of the CLOB streaming API. Must use WSS in production. */
   wsUrl: string
   /**
    * Solana keypair signer. Used to sign auth headers for every REST request
-   * and for WS subscription messages.
+   * and for WS auth frames when wsAuth.signedFrame is enabled.
    *
    * Auth header scheme:
    *   X-Timestamp:  Unix ms (string)
@@ -81,6 +81,26 @@ export interface ClobClientConfig {
     maxDelayMs?: number
     /** Maximum number of reconnect attempts before giving up. Default: 10 */
     maxAttempts?: number
+  }
+  /**
+   * WebSocket authentication. Configure to match the server's auth scheme.
+   * By default no WS auth is sent (backward compatible).
+   */
+  wsAuth?: {
+    /**
+     * If true, sends a signed AUTH frame on WS open, before any SUBSCRIBE
+     * messages. Signed with the agent's existing keypair — no additional
+     * secret needed. Recommended for production.
+     *
+     * Frame shape: { type: "AUTH", publicKey, timestamp, signature }
+     * where signature = base64url(Ed25519(privateKey, "WS_AUTH:<timestamp>"))
+     */
+    signedFrame?: boolean
+    /**
+     * If set, appends ?token=<value> to the WS URL at connection time.
+     * Use for servers that authenticate via a pre-shared token in the URL.
+     */
+    urlToken?: string
   }
 }
 
@@ -102,6 +122,39 @@ export interface MarketSubscription {
   onFill: (fill: Fill) => void
 }
 
+// ─── Runtime schema validation ────────────────────────────────────────────────
+
+/**
+ * Guards against malformed, unexpected, or malicious server payloads.
+ * TypeScript casts provide no runtime safety — this does.
+ */
+function isValidWsMessage(raw: unknown): raw is WsMessage {
+  if (typeof raw !== "object" || raw === null) return false
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.data !== "object" || obj.data === null) return false
+  const data = obj.data as Record<string, unknown>
+
+  switch (obj.type) {
+    case "snapshot":
+      return typeof data.marketId === "string" && typeof data.seq === "number"
+    case "diff":
+      return (
+        typeof data.marketId === "string" &&
+        typeof data.seq === "number" &&
+        typeof data.prevSeq === "number"
+      )
+    case "fill":
+      return (
+        typeof data.marketId === "string" &&
+        typeof data.orderId === "string" &&
+        typeof data.size === "number" &&
+        (data.size as number) > 0
+      )
+    default:
+      return false
+  }
+}
+
 // ─── ClobClient ───────────────────────────────────────────────────────────────
 
 export class ClobClient {
@@ -114,6 +167,7 @@ export class ClobClient {
       maxDelayMs: number
       maxAttempts: number
     }
+    wsAuth: ClobClientConfig["wsAuth"]
   }
 
   private ws: WebSocket | null = null
@@ -126,6 +180,19 @@ export class ClobClient {
   private stopped = false
 
   constructor(config: ClobClientConfig) {
+    if (!config.baseUrl.startsWith("https://")) {
+      throw new Error(
+        `[ClobClient] baseUrl must use HTTPS (got: "${config.baseUrl}"). ` +
+        "Signed auth headers must never travel over plaintext."
+      )
+    }
+    if (!config.wsUrl.startsWith("wss://")) {
+      throw new Error(
+        `[ClobClient] wsUrl must use WSS (got: "${config.wsUrl}"). ` +
+        "Signed auth frames must never travel over plaintext."
+      )
+    }
+
     this.cfg = {
       baseUrl: config.baseUrl,
       wsUrl: config.wsUrl,
@@ -134,7 +201,8 @@ export class ClobClient {
         initialDelayMs: config.reconnect?.initialDelayMs ?? 500,
         maxDelayMs: config.reconnect?.maxDelayMs ?? 30_000,
         maxAttempts: config.reconnect?.maxAttempts ?? 10
-      }
+      },
+      wsAuth: config.wsAuth
     }
   }
 
@@ -200,7 +268,11 @@ export class ClobClient {
       let message = `HTTP ${response.status}`
       try {
         const text = await response.text()
-        if (text) message = `HTTP ${response.status}: ${text}`
+        if (text) {
+          // Truncate verbose server errors to prevent internal details leaking into logs.
+          const truncated = text.length > 200 ? `${text.slice(0, 200)}…` : text
+          message = `HTTP ${response.status}: ${truncated}`
+        }
       } catch {
         /* ignore */
       }
@@ -254,28 +326,76 @@ export class ClobClient {
 
   // ── WebSocket ─────────────────────────────────────────────────────────────
 
+  private _buildWsUrl(): string {
+    if (this.cfg.wsAuth?.urlToken) {
+      return `${this.cfg.wsUrl}?token=${encodeURIComponent(this.cfg.wsAuth.urlToken)}`
+    }
+    return this.cfg.wsUrl
+  }
+
+  /**
+   * Sends a signed AUTH frame. No extra secret — uses the existing agent keypair.
+   * Server verifies Ed25519 signature against the agent's public key.
+   */
+  private async _sendSignedAuthFrame(ws: WebSocket): Promise<void> {
+    const timestamp = Date.now().toString()
+    const messageBytes = new TextEncoder().encode(`WS_AUTH:${timestamp}`)
+    const signatureBuffer = await crypto.subtle.sign(
+      "Ed25519",
+      this.cfg.signer.keyPair.privateKey,
+      messageBytes
+    )
+    ws.send(JSON.stringify({
+      type: "AUTH",
+      publicKey: this.cfg.signer.address,
+      timestamp,
+      signature: Buffer.from(signatureBuffer).toString("base64url")
+    }))
+  }
+
+  private _sendSubscriptions(ws: WebSocket): void {
+    for (const marketId of this.subscriptions.keys()) {
+      ws.send(JSON.stringify({ type: "SUBSCRIBE", marketId }))
+    }
+  }
+
   private _connect(): void {
     if (this.stopped) return
 
-    const ws = new WebSocket(this.cfg.wsUrl)
+    const ws = new WebSocket(this._buildWsUrl())
     this.ws = ws
 
     ws.on("open", () => {
       this.reconnectAttempts = 0
-      // Re-subscribe all active markets after every (re)connect.
-      for (const marketId of this.subscriptions.keys()) {
-        ws.send(JSON.stringify({ type: "SUBSCRIBE", marketId }))
+
+      if (this.cfg.wsAuth?.signedFrame) {
+        // Auth frame requires async signing — SUBSCRIBE sent only after auth completes.
+        this._sendSignedAuthFrame(ws)
+          .then(() => this._sendSubscriptions(ws))
+          .catch((cause) => {
+            console.error("[ClobClient] WS auth frame signing failed — closing", cause)
+            ws.close()
+          })
+      } else {
+        // No signed frame — subscribe synchronously (URL token is already in the URL).
+        this._sendSubscriptions(ws)
       }
     })
 
     ws.on("message", (data) => {
-      let msg: WsMessage
+      let raw: unknown
       try {
-        msg = JSON.parse(data.toString()) as WsMessage
+        raw = JSON.parse(data.toString())
       } catch {
         return // ignore malformed frames
       }
-      this._handleMessage(msg)
+
+      if (!isValidWsMessage(raw)) {
+        console.warn("[ClobClient] Received WS message with unexpected shape — ignoring")
+        return
+      }
+
+      this._handleMessage(raw)
     })
 
     ws.on("close", () => {

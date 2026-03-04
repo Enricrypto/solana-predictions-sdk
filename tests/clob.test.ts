@@ -62,6 +62,10 @@ const { MockWebSocket, getLastWs } = vi.hoisted(() => {
       this.emit("message", JSON.stringify(data))
     }
 
+    simulateRawMessage(raw: string): void {
+      this.emit("message", raw)
+    }
+
     simulateClose(): void {
       this.readyState = MockWebSocket.CLOSED
       this.emit("close")
@@ -246,6 +250,26 @@ describe("placeOrder", () => {
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.error.code).toBe("CLOB_REQUEST_FAILED")
   })
+
+  it("truncates long server error bodies to 200 chars", async () => {
+    stubFetchError(500, "x".repeat(300))
+    const client = makeClient()
+
+    const result = await client.placeOrder({
+      marketId: MARKET_ID,
+      side: "YES",
+      type: "BID",
+      price: 55,
+      size: 100,
+    })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      // Body (300 chars) is truncated at 200 then "…" appended
+      expect(result.error.message.length).toBeLessThan(250)
+      expect(result.error.message).toContain("…")
+    }
+  })
 })
 
 // ─── REST: cancelOrder ────────────────────────────────────────────────────────
@@ -268,6 +292,32 @@ describe("cancelOrder", () => {
 
     const fetchCall = vi.mocked(fetch).mock.calls[0]
     expect(fetchCall[0]).toContain("order%2Fwith%2Fslashes")
+  })
+})
+
+// ─── HTTPS enforcement ────────────────────────────────────────────────────────
+
+describe("HTTPS enforcement", () => {
+  it("throws when baseUrl uses http://", () => {
+    expect(
+      () =>
+        new ClobClient({
+          baseUrl: "http://clob.test",
+          wsUrl: "wss://clob.test/ws",
+          signer: mockSigner,
+        }),
+    ).toThrow(/baseUrl must use HTTPS/)
+  })
+
+  it("throws when wsUrl uses ws://", () => {
+    expect(
+      () =>
+        new ClobClient({
+          baseUrl: "https://clob.test",
+          wsUrl: "ws://clob.test/ws",
+          signer: mockSigner,
+        }),
+    ).toThrow(/wsUrl must use WSS/)
   })
 })
 
@@ -407,6 +457,131 @@ describe("subscribeMarket / order book", () => {
     })
 
     expect(onBook.mock.calls.length).toBe(callsAfterSnapshot)
+  })
+})
+
+// ─── WS: schema validation ────────────────────────────────────────────────────
+
+describe("WS schema validation", () => {
+  it("ignores messages with an unknown type", () => {
+    const client = makeClient()
+    const onBook = vi.fn()
+    const onFill = vi.fn()
+
+    client.subscribeMarket(MARKET_ID, { onBook, onFill })
+    const ws = getLastWs()!
+    ws.simulateOpen()
+    ws.simulateMessage({ type: "unknown_event", data: { marketId: MARKET_ID, seq: 1 } })
+
+    expect(onBook).not.toHaveBeenCalled()
+    expect(onFill).not.toHaveBeenCalled()
+  })
+
+  it("ignores snapshot messages missing required seq field", () => {
+    const client = makeClient()
+    const onBook = vi.fn()
+
+    client.subscribeMarket(MARKET_ID, { onBook, onFill: vi.fn() })
+    const ws = getLastWs()!
+    ws.simulateOpen()
+    ws.simulateMessage({ type: "snapshot", data: { marketId: MARKET_ID } }) // no seq
+
+    expect(onBook).not.toHaveBeenCalled()
+  })
+
+  it("ignores diff messages missing required prevSeq field", () => {
+    const client = makeClient()
+    const onBook = vi.fn()
+
+    client.subscribeMarket(MARKET_ID, { onBook, onFill: vi.fn() })
+    const ws = getLastWs()!
+    ws.simulateOpen()
+    ws.simulateMessage(SNAPSHOT)
+    ws.simulateMessage({ type: "diff", data: { marketId: MARKET_ID, seq: 2 } }) // no prevSeq
+
+    expect(onBook).toHaveBeenCalledTimes(1) // only the snapshot
+  })
+
+  it("ignores fill messages with size <= 0", () => {
+    const client = makeClient()
+    const onFill = vi.fn()
+
+    client.subscribeMarket(MARKET_ID, { onBook: vi.fn(), onFill })
+    const ws = getLastWs()!
+    ws.simulateOpen()
+    ws.simulateMessage({
+      type: "fill",
+      data: { marketId: MARKET_ID, orderId: "order-1", size: 0 },
+    })
+
+    expect(onFill).not.toHaveBeenCalled()
+  })
+
+  it("ignores unparseable (non-JSON) frames", () => {
+    const client = makeClient()
+    const onBook = vi.fn()
+
+    client.subscribeMarket(MARKET_ID, { onBook, onFill: vi.fn() })
+    const ws = getLastWs()!
+    ws.simulateOpen()
+    ws.simulateRawMessage("not valid json {{{{")
+
+    expect(onBook).not.toHaveBeenCalled()
+  })
+})
+
+// ─── WS: auth ─────────────────────────────────────────────────────────────────
+
+describe("WS auth", () => {
+  it("sends signed AUTH frame before SUBSCRIBE when signedFrame is true", async () => {
+    const client = new ClobClient({
+      baseUrl: "https://clob.test",
+      wsUrl: "wss://clob.test/ws",
+      signer: mockSigner,
+      wsAuth: { signedFrame: true },
+    })
+
+    client.subscribeMarket(MARKET_ID, { onBook: vi.fn(), onFill: vi.fn() })
+    const ws = getLastWs()!
+    ws.simulateOpen()
+
+    // Auth signing is async — flush the microtask/promise chain
+    await new Promise<void>((r) => setTimeout(r, 0))
+
+    const sent = ws.sent.map((s) => JSON.parse(s))
+    expect(sent[0]).toMatchObject({
+      type: "AUTH",
+      publicKey: mockSigner.address,
+      timestamp: expect.any(String),
+      signature: expect.any(String),
+    })
+    expect(sent[1]).toMatchObject({ type: "SUBSCRIBE", marketId: MARKET_ID })
+  })
+
+  it("appends ?token=<value> to WS URL when urlToken is set", () => {
+    const client = new ClobClient({
+      baseUrl: "https://clob.test",
+      wsUrl: "wss://clob.test/ws",
+      signer: mockSigner,
+      wsAuth: { urlToken: "my-secret-token" },
+    })
+
+    client.subscribeMarket(MARKET_ID, { onBook: vi.fn(), onFill: vi.fn() })
+    const ws = getLastWs()!
+
+    expect(ws.url).toContain("token=my-secret-token")
+  })
+
+  it("does NOT send an AUTH frame when wsAuth is not configured (default)", () => {
+    const client = makeClient()
+
+    client.subscribeMarket(MARKET_ID, { onBook: vi.fn(), onFill: vi.fn() })
+    const ws = getLastWs()!
+    ws.simulateOpen()
+
+    const sent = ws.sent.map((s) => JSON.parse(s))
+    const authFrames = sent.filter((m) => m.type === "AUTH")
+    expect(authFrames).toHaveLength(0)
   })
 })
 

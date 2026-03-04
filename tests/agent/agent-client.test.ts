@@ -9,6 +9,7 @@ import type { QuoteStrategy } from '../../src/market-maker/spreads.js'
 
 const mockPlaceOrder = vi.fn()
 const mockCancelOrder = vi.fn()
+const mockGetOpenOrders = vi.fn()
 const mockSubscribeMarket = vi.fn()
 const mockUnsubscribeMarket = vi.fn()
 const mockClientDisconnect = vi.fn()
@@ -18,6 +19,7 @@ function makeMockClient(): PredictionsClient {
     clob: {
       placeOrder: mockPlaceOrder,
       cancelOrder: mockCancelOrder,
+      getOpenOrders: mockGetOpenOrders,
       subscribeMarket: mockSubscribeMarket,
       unsubscribeMarket: mockUnsubscribeMarket,
     },
@@ -74,14 +76,15 @@ describe('AgentClient', () => {
     vi.clearAllMocks()
     mockPlaceOrder.mockResolvedValue(ok({ ...MOCK_ORDER }))
     mockCancelOrder.mockResolvedValue(ok({ cancelled: true }))
+    mockGetOpenOrders.mockResolvedValue(ok([]))
     agent = new AgentClient(makeMockClient())
   })
 
   // ── startQuoting ──────────────────────────────────────────────────────────
 
   describe('startQuoting', () => {
-    it('calls subscribeMarket with the given marketId and callbacks', () => {
-      agent.startQuoting(MARKET_ID, STRATEGY)
+    it('calls subscribeMarket with the given marketId and callbacks', async () => {
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       expect(mockSubscribeMarket).toHaveBeenCalledWith(
         MARKET_ID,
         expect.objectContaining({
@@ -90,13 +93,46 @@ describe('AgentClient', () => {
         }),
       )
     })
+
+    it('calls getOpenOrders on startup for ghost-order sweep', async () => {
+      await agent.startQuoting(MARKET_ID, STRATEGY)
+      expect(mockGetOpenOrders).toHaveBeenCalledWith(MARKET_ID)
+    })
+
+    it('cancels ghost orders from a prior session and emits STARTUP_CANCEL', async () => {
+      const ghostOrder = { ...MOCK_ORDER, id: 'ghost-1' }
+      mockGetOpenOrders.mockResolvedValue(ok([ghostOrder]))
+      const actions: unknown[] = []
+
+      await agent.startQuoting(MARKET_ID, { ...STRATEGY, onAction: (a) => actions.push(a) })
+
+      expect(mockCancelOrder).toHaveBeenCalledWith('ghost-1')
+      expect(actions).toContainEqual({
+        type: 'STARTUP_CANCEL',
+        marketId: MARKET_ID,
+        orderId: 'ghost-1',
+      })
+    })
+
+    it('warns but still subscribes when getOpenOrders fails', async () => {
+      mockGetOpenOrders.mockResolvedValue(
+        err({ code: 'CLOB_REQUEST_FAILED', message: 'Network error' }),
+      )
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+      await agent.startQuoting(MARKET_ID, STRATEGY)
+
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('getOpenOrders failed'))
+      expect(mockSubscribeMarket).toHaveBeenCalledWith(MARKET_ID, expect.any(Object))
+      warnSpy.mockRestore()
+    })
   })
 
   // ── onFill → inventory ────────────────────────────────────────────────────
 
   describe('onFill', () => {
-    it('updates inventory on fill', () => {
-      agent.startQuoting(MARKET_ID, STRATEGY)
+    it('updates inventory on fill', async () => {
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onFill } = getCallbacks()
 
       onFill({
@@ -118,7 +154,7 @@ describe('AgentClient', () => {
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'bid-1', type: 'BID' }))
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'ask-1', type: 'ASK' }))
 
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook, onFill } = getCallbacks()
 
       onBook(MOCK_BOOK)
@@ -148,7 +184,7 @@ describe('AgentClient', () => {
 
   describe('onBook quoting loop', () => {
     it('places BID and ASK when book has a valid spread', async () => {
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook } = getCallbacks()
 
       onBook(MOCK_BOOK)
@@ -168,7 +204,7 @@ describe('AgentClient', () => {
         ...MOCK_BOOK,
         bids: { yes: [], no: [] },
       }
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook } = getCallbacks()
 
       onBook(thinBook)
@@ -183,7 +219,7 @@ describe('AgentClient', () => {
         err({ code: 'CLOB_REQUEST_FAILED', message: 'Order rejected' }),
       )
 
-      agent.startQuoting(MARKET_ID, { ...STRATEGY, onError })
+      await agent.startQuoting(MARKET_ID, { ...STRATEGY, onError })
       const { onBook } = getCallbacks()
 
       onBook(MOCK_BOOK)
@@ -198,7 +234,7 @@ describe('AgentClient', () => {
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'ask-1', type: 'ASK' }))
         .mockResolvedValue(ok({ ...MOCK_ORDER }))
 
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook } = getCallbacks()
 
       // First requote — places bid-1 and ask-1
@@ -225,7 +261,7 @@ describe('AgentClient', () => {
       })
       mockPlaceOrder.mockReturnValue(hanging)
 
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook } = getCallbacks()
 
       // First onBook: starts requote (will hang at placeOrder)
@@ -256,7 +292,7 @@ describe('AgentClient', () => {
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'bid-1', type: 'BID' }))
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'ask-1', type: 'ASK' }))
 
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook } = getCallbacks()
 
       onBook(MOCK_BOOK)
@@ -288,7 +324,7 @@ describe('AgentClient', () => {
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'bid-1', type: 'BID' }))
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'ask-1', type: 'ASK' }))
 
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook } = getCallbacks()
 
       onBook(MOCK_BOOK)
@@ -306,7 +342,7 @@ describe('AgentClient', () => {
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'bid-1', type: 'BID' }))
         .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'ask-1', type: 'ASK' }))
 
-      agent.startQuoting(MARKET_ID, STRATEGY)
+      await agent.startQuoting(MARKET_ID, STRATEGY)
       const { onBook } = getCallbacks()
       onBook(MOCK_BOOK)
       await flush()
@@ -324,6 +360,29 @@ describe('AgentClient', () => {
       if (result.ok) expect(result.value.cancelled).toBe(1) // only ASK cancelled
       expect(mockCancelOrder).toHaveBeenCalledTimes(2) // tried both
     })
+
+    it('emits ORDER_CANCELLED actions for successfully cancelled orders', async () => {
+      mockPlaceOrder
+        .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'bid-1', type: 'BID' }))
+        .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'ask-1', type: 'ASK' }))
+
+      const actions: unknown[] = []
+      await agent.startQuoting(MARKET_ID, { ...STRATEGY, onAction: (a) => actions.push(a) })
+      const { onBook } = getCallbacks()
+
+      onBook(MOCK_BOOK)
+      await flush()
+      actions.length = 0 // clear ORDER_PLACED actions from requote
+
+      await agent.flattenPosition(MARKET_ID)
+
+      expect(actions).toContainEqual(
+        expect.objectContaining({ type: 'ORDER_CANCELLED', side: 'BID', orderId: 'bid-1' }),
+      )
+      expect(actions).toContainEqual(
+        expect.objectContaining({ type: 'ORDER_CANCELLED', side: 'ASK', orderId: 'ask-1' }),
+      )
+    })
   })
 
   // ── Risk limits ───────────────────────────────────────────────────────────
@@ -332,7 +391,7 @@ describe('AgentClient', () => {
     it('calls onError and skips quoting when maxDelta is exceeded', async () => {
       const onError = vi.fn()
 
-      agent.startQuoting(MARKET_ID, { ...STRATEGY, maxDelta: 100, onError })
+      await agent.startQuoting(MARKET_ID, { ...STRATEGY, maxDelta: 100, onError })
       const { onBook, onFill } = getCallbacks()
 
       // Build a position with delta = 500 (exceeds maxDelta 100)
@@ -353,6 +412,75 @@ describe('AgentClient', () => {
       expect(mockPlaceOrder).not.toHaveBeenCalled()
       expect(onError).toHaveBeenCalledWith(
         expect.objectContaining({ message: expect.stringContaining('maxDelta') }),
+      )
+    })
+
+    it('emits QUOTE_SKIPPED when risk limit is exceeded', async () => {
+      const actions: unknown[] = []
+
+      await agent.startQuoting(MARKET_ID, {
+        ...STRATEGY,
+        maxDelta: 100,
+        onAction: (a) => actions.push(a),
+        onError: vi.fn(),
+      })
+      const { onBook, onFill } = getCallbacks()
+
+      onFill({
+        id: 'fill-1',
+        orderId: 'order-1',
+        marketId: MARKET_ID,
+        side: 'YES',
+        type: 'BID',
+        price: 48,
+        size: 500,
+        filledAt: Date.now(),
+      })
+
+      onBook(MOCK_BOOK)
+      await flush()
+
+      expect(actions).toContainEqual(
+        expect.objectContaining({ type: 'QUOTE_SKIPPED', marketId: MARKET_ID }),
+      )
+    })
+  })
+
+  // ── onAction audit trail ──────────────────────────────────────────────────
+
+  describe('onAction audit trail', () => {
+    it('emits ORDER_PLACED for both BID and ASK after a successful requote', async () => {
+      mockPlaceOrder
+        .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'bid-1', type: 'BID' }))
+        .mockResolvedValueOnce(ok({ ...MOCK_ORDER, id: 'ask-1', type: 'ASK' }))
+
+      const actions: unknown[] = []
+      await agent.startQuoting(MARKET_ID, { ...STRATEGY, onAction: (a) => actions.push(a) })
+      const { onBook } = getCallbacks()
+
+      onBook(MOCK_BOOK)
+      await flush()
+
+      expect(actions).toContainEqual(
+        expect.objectContaining({ type: 'ORDER_PLACED', side: 'BID', orderId: 'bid-1', price: 48 }),
+      )
+      expect(actions).toContainEqual(
+        expect.objectContaining({ type: 'ORDER_PLACED', side: 'ASK', orderId: 'ask-1', price: 52 }),
+      )
+    })
+
+    it('emits QUOTE_SKIPPED when book is too thin', async () => {
+      const thinBook: OrderBook = { ...MOCK_BOOK, bids: { yes: [], no: [] } }
+      const actions: unknown[] = []
+
+      await agent.startQuoting(MARKET_ID, { ...STRATEGY, onAction: (a) => actions.push(a) })
+      const { onBook } = getCallbacks()
+
+      onBook(thinBook)
+      await flush()
+
+      expect(actions).toContainEqual(
+        expect.objectContaining({ type: 'QUOTE_SKIPPED', marketId: MARKET_ID, reason: 'book too thin' }),
       )
     })
   })
